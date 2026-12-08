@@ -5,6 +5,7 @@ changes; stream/file-url endpoints are deliberately not part of this adapter.
 Approved partner credentials remain a backward-compatible fallback.
 """
 
+import copy
 import datetime
 import math
 import os
@@ -16,7 +17,7 @@ import requests
 
 from ...qobuz_web import parse_web_request
 from ..config import REQUEST_TIMEOUT, polite_sleep, required_env
-from ..logs import log_warn
+from ..logs import log_note, log_remove, log_warn
 from ..matching import (
     FUZZY_THRESHOLD,
     _artist_similarity,
@@ -141,6 +142,7 @@ def _normalized_track(track):
         "hires": _quality_field(album, track, "hires"),
         "added_at": str(track.get("favorited_at") or track.get("created_at") or ""),
         "image": image,
+        "release_date": album.get("release_date_original") or None,
     }
 
 
@@ -242,6 +244,85 @@ def _error_message(response):
     return ""
 
 
+# --- Playlist sharding: one logical playlist spread over several Qobuz playlists.
+# Each shard of a group of two or more carries a marker line in its description.
+_MARKER = re.compile(r"songmirror-shard group=(\S+) n=(\d+)(?: cap=(\d+))?")
+_UPDATED = re.compile(r"\s*\(updated [^)]*\)\s*$")
+
+
+def _env_int(name, default, minimum):
+    try:
+        value = int(os.getenv(name, ""))
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def _parse_marker(description):
+    """(group, n, learned cap or None) from a description, or None."""
+    match = _MARKER.search(description or "")
+    if not match:
+        return None
+    return match.group(1), int(match.group(2)), int(match.group(3)) if match.group(3) else None
+
+
+def _marker_line(description):
+    return next((line.strip() for line in str(description or "").splitlines() if _MARKER.search(line)), None)
+
+
+def _strip_marker(description):
+    kept = [line for line in str(description or "").splitlines() if not _MARKER.search(line)]
+    return "\n".join(kept).rstrip()
+
+
+def _years_range(entries):
+    years = sorted(int(str(e.get("release_date"))[:4]) for e in entries
+                   if str(e.get("release_date") or "")[:4].isdigit())
+    if not years:
+        return ""
+    return str(years[0]) if years[0] == years[-1] else f"{years[0]}-{years[-1]}"
+
+
+def _format_marker(group, n, cap, years, today):
+    line = f"songmirror-shard group={group} n={n}" + (f" cap={cap}" if cap else "")
+    return line + (f" · {years}" if years else "") + f" (updated {today.isoformat()})"
+
+
+def _same_marker(current, wanted):
+    """Markers are equal when only the `(updated ...)` date differs."""
+    return current is not None and _UPDATED.sub("", current) == _UPDATED.sub("", wanted)
+
+
+def _tag_entries(rows, shard_id):
+    for row in rows:
+        row["_shard_id"] = str(shard_id)
+    return rows
+
+
+def _collapse_shards(playlists):
+    """Hide shards 2..N behind their shard 1; unmarked playlists pass through."""
+    by_id = {str(p.get("id")): p for p in playlists}
+    members, claimed = {}, set()
+    for playlist in playlists:
+        marker = _parse_marker(playlist.get("description"))
+        if marker and marker[1] >= 2 and marker[0] in by_id and marker[0] != str(playlist.get("id")):
+            members.setdefault(marker[0], []).append((marker[1], str(playlist.get("id")), playlist))
+            claimed.add(id(playlist))
+    out = []
+    for playlist in playlists:
+        rows = members.get(str(playlist.get("id")))
+        if rows:
+            shards = [{**playlist, "_shard_n": 1}]
+            shards += [{**row, "_shard_n": n} for n, _id, row in sorted(rows, key=lambda r: r[:2])]
+            counts = [shard.get("tracks_count") for shard in shards]
+            own = _parse_marker(playlist.get("description"))
+            out.append({**playlist, "_shards": shards, "_shard_cap": own[2] if own else None,
+                        "tracks_count": None if None in counts else sum(counts)})
+        elif id(playlist) not in claimed:
+            out.append(playlist)
+    return out
+
+
 class QobuzTarget(MirrorTarget):
     name = "Qobuz"
     tag = "qobuz"
@@ -250,6 +331,8 @@ class QobuzTarget(MirrorTarget):
     replay_chronology = None
     stable_occurrence_ids = True
     favorite_tracks_name = "Favorite Tracks"
+    _cap = 2000
+    _headroom = 25
 
     @classmethod
     def resolve_cache_path(cls, opts=None):
@@ -257,6 +340,10 @@ class QobuzTarget(MirrorTarget):
 
     def __init__(self):
         self.cache_file = self.resolve_cache_path()
+        self._cap = _env_int("QOBUZ_PLAYLIST_CAP", 2000, 1)
+        self._headroom = _env_int("QOBUZ_PLAYLIST_HEADROOM", 25, 0)
+        self._layouts = {}
+        self._ranks = {}
         web_request = (os.getenv("QOBUZ_WEB_REQUEST") or "").strip()
         self._browser_mode = bool(web_request)
         if web_request:
@@ -340,6 +427,10 @@ class QobuzTarget(MirrorTarget):
         return self._first_playlists_by_name(self.browse_playlists())
 
     def browse_playlists(self):
+        """The account's playlists with each shard group collapsed into one row."""
+        return _collapse_shards(self._user_playlists())
+
+    def _user_playlists(self):
         out, offset = [], 0
         while True:
             params = {"limit": 100, "offset": offset}
@@ -380,6 +471,13 @@ class QobuzTarget(MirrorTarget):
     def update_details(self, playlist, changes):
         params = {"playlist_id": str(self.playlist_id(playlist))}
         params.update({key: changes[key] for key in ("name", "description") if key in changes})
+        marker = _marker_line(playlist.get("description"))
+        if "description" in changes and marker:
+            text = _strip_marker(changes["description"])
+            params["description"] = f"{text}\n\n{marker}" if text else marker
+            lay = getattr(self, "_layouts", {}).get(str(self.playlist_id(playlist)))
+            if lay:
+                lay["shards"][0]["description"] = params["description"]
         if "public" in changes:
             params["is_public"] = _flag(changes["public"])
         self._request("POST", "playlist/update", params=params)
@@ -395,6 +493,8 @@ class QobuzTarget(MirrorTarget):
             "POST", "playlist/create", params={"name": name, "description": description, "is_public": public}
         )
         polite_sleep(0.4)
+        if isinstance(playlist, dict) and playlist.get("id") is not None:
+            self._remember_layout(playlist, [(playlist, [])])
         return playlist
 
     def fetch_playlist(self, playlist_id):
@@ -423,12 +523,32 @@ class QobuzTarget(MirrorTarget):
             raise RuntimeError("Qobuz playlist cursor is not a valid offset") from exc
         if offset < 0:
             raise RuntimeError("Qobuz playlist cursor is not a valid offset")
+        if playlist.get("_shards"):
+            return self._sharded_page(playlist["_shards"], offset)
+        return self._page(playlist["id"], offset)
 
+    def _sharded_page(self, shards, offset):
+        """One page of a group, addressed by an offset across its concatenated shards."""
+        start = 0
+        for shard in shards:
+            count = shard.get("tracks_count") or 0
+            if offset < start + count:
+                rows, cursor = self._page(shard["id"], offset - start)
+                rows = _tag_entries(rows, shard["id"])
+                if cursor is None and shard is not shards[-1]:
+                    cursor = str(start + count)
+                elif cursor is not None:
+                    cursor = str(start + int(cursor))
+                return rows, cursor
+            start += count
+        return [], None
+
+    def _page(self, playlist_id, offset):
         body = self._request(
             "GET",
             "playlist/get",
             params={
-                "playlist_id": playlist["id"],
+                "playlist_id": playlist_id,
                 "extra": "tracks",
                 "limit": 20,
                 "offset": offset,
@@ -454,12 +574,37 @@ class QobuzTarget(MirrorTarget):
         return [_normalized_track(track) for track in items], next_cursor
 
     def playlist_tracks(self, playlist):
-        tracks, offset = [], 0
+        """Every track of the playlist; a shard group reads as its shards concatenated.
+        The shard layout is remembered for the writes that follow."""
+        shards = playlist.get("_shards")
+        if not shards:
+            tracks = self._read_shard(playlist["id"])
+            self._remember_layout(playlist, [(playlist, tracks)])
+            return tracks
+        rows = [(shard, _tag_entries(self._read_shard(shard["id"]), shard["id"])) for shard in shards]
+        self._remember_layout(playlist, rows)
+        return [track for _shard, tracks in rows for track in tracks]
+
+    def _remember_layout(self, playlist, rows):
+        marker = _parse_marker(playlist.get("description"))
+        shards = [{"id": str(shard["id"]), "name": shard.get("name", ""), "n": shard.get("_shard_n") or 1,
+                   "description": shard.get("description") or "", "entries": list(tracks)}
+                  for shard, tracks in rows]
+        self._layout_map()[str(playlist["id"])] = {
+            "cap": playlist.get("_shard_cap") or (marker[2] if marker else None),
+            "public": playlist.get("is_public"), "shards": shards, "dry": False,
+            "stats": {"adds": 0, "moves": 0, "cascades": 0, "created": 0, "dedupe": 0}}
+
+    def _layout_map(self):
+        return self.__dict__.setdefault("_layouts", {})
+
+    def _read_shard(self, playlist_id, offset=0, limit=100):
+        tracks = []
         while True:
             body = self._request(
                 "GET",
                 "playlist/get",
-                params={"playlist_id": playlist["id"], "extra": "tracks", "limit": 100, "offset": offset},
+                params={"playlist_id": playlist_id, "extra": "tracks", "limit": limit, "offset": offset},
             )
             container = body.get("tracks") or {}
             items = container.get("items") or []
@@ -478,7 +623,7 @@ class QobuzTarget(MirrorTarget):
                     raise RuntimeError(
                         f"Qobuz playlist read incomplete: stopped at {offset} of {total} tracks"
                     )
-            elif not items or len(items) < 100:
+            elif not items or len(items) < limit:
                 return tracks
 
     def favorite_tracks(self):
@@ -528,13 +673,19 @@ class QobuzTarget(MirrorTarget):
         return str(track.get("id")) if track.get("id") is not None else None
 
     def playlist_count(self, playlist):
+        shards = playlist.get("_shards")
+        if shards:
+            counts = [shard.get("tracks_count") for shard in shards]
+            return None if None in counts else sum(counts)
         return playlist.get("tracks_count")
 
     def playlist_name(self, playlist):
         return playlist.get("name", "")
 
     def playlist_description(self, playlist):
-        return playlist.get("description", "") or ""
+        """The user's description; the shard marker line is internal and hidden."""
+        description = playlist.get("description", "") or ""
+        return _strip_marker(description) if _marker_line(description) else description
 
     def _search(self, query, limit=20):
         body = self._request("GET", "catalog/search", params={"query": query, "type": "tracks", "limit": limit})
@@ -873,6 +1024,26 @@ class QobuzTarget(MirrorTarget):
                 and not _available(track))
 
     def add(self, playlist, target_ids):
+        """Add tracks at their source-order position and return the ids Qobuz accepted.
+
+        A playlist this target has neither read nor created takes the plain append
+        path. Otherwise each track goes to the shard its slice belongs to, with
+        cascades and new shards when a shard is full."""
+        if "_shards" not in playlist and str(playlist["id"]) not in self._layout_map():
+            return self._add_plain(playlist, target_ids)
+        lay = self._layout(playlist)
+        if lay is None:
+            return self._add_plain(playlist, target_ids)
+        ids = [str(target_id) for target_id in target_ids]
+        rank = self._rank_map().get(str(playlist["id"]), {})
+        placed = set()
+        for tid in sorted(dict.fromkeys(ids), key=lambda t: (t not in rank, rank.get(t, 0))):
+            if self._place(lay, tid, self._insert_index(lay, tid, rank)):
+                placed.add(tid)
+        self._refresh_markers(lay)
+        return [tid for tid in ids if tid in placed]
+
+    def _add_plain(self, playlist, target_ids):
         """Add tracks one at a time and return the ids Qobuz accepted.
 
         A 400 skips a track only when a fresh catalog lookup reports it missing
@@ -903,9 +1074,303 @@ class QobuzTarget(MirrorTarget):
         entry_id = track.get("relationship_id")
         if entry_id is None:
             raise RuntimeError(f"Qobuz did not return the playlist_track_id for track {track.get('id')}")
+        lay = self._layout_map().get(str(playlist["id"]))
+        shard = self._shard_of(lay, track) if lay else None
+        if shard is not None and shard["id"] != str(playlist["id"]):
+            shard_id = shard["id"]
+        elif shard is None and track.get("_shard_id"):
+            shard_id = track["_shard_id"]
+        else:
+            shard_id = playlist["id"]
         self._request(
             "POST",
             "playlist/deleteTracks",
-            params={"playlist_id": playlist["id"], "playlist_track_ids": str(entry_id)},
+            params={"playlist_id": shard_id, "playlist_track_ids": str(entry_id)},
         )
         polite_sleep(0.3)
+        if shard is not None:
+            shard["entries"][:] = [e for e in shard["entries"] if e["relationship_id"] != entry_id]
+            if len(lay["shards"]) >= 2:
+                self._sync_marker(lay, shard)
+
+    @staticmethod
+    def _shard_of(lay, track):
+        """The layout shard a track lives in: its `_shard_id` tag, else whoever holds its entry."""
+        tagged = track.get("_shard_id")
+        return next((s for s in lay["shards"]
+                     if (s["id"] == str(tagged) if tagged is not None
+                         else any(e["relationship_id"] == track.get("relationship_id") for e in s["entries"]))), None)
+
+    # --- sharding engine -------------------------------------------------
+
+    def move_tracks(self, playlist_id, playlist_track_ids, insert_before):
+        """Move entries within one playlist; `insert_before` is a 1-based position as before the move."""
+        self._request(
+            "POST",
+            "playlist/updateTracksPosition",
+            params={"playlist_id": str(playlist_id),
+                    "playlist_track_ids": ",".join(str(i) for i in playlist_track_ids),
+                    "insert_before": int(insert_before)},
+        )
+        polite_sleep(0.3)
+
+    def _rank_map(self):
+        return self.__dict__.setdefault("_ranks", {})
+
+    def _layout(self, playlist):
+        """The group's layout, reading it if needed; None when the read registered none."""
+        key = str(playlist["id"])
+        if key not in self._layout_map():
+            self.playlist_tracks(playlist)
+        return self._layout_map().get(key)
+
+    def _limit(self, lay):
+        """Most tracks a shard is filled to: the effective cap less headroom (at most a tenth of it)."""
+        cap = self._effective_cap(lay)
+        return max(1, cap - min(self._headroom, cap // 10))
+
+    def _effective_cap(self, lay):
+        return min(self._cap, lay["cap"]) if lay.get("cap") else self._cap
+
+    def arrange_source_order(self, playlist, ordered_ids, pending_ids, *, execute, removal_budget):
+        """Pre-write hook from mirror_pair: remember the source order for add(),
+        drop cross-shard duplicates and re-stamp markers (execute), or log the
+        planned adds, moves, cascades and shard creations without writing (dry run)."""
+        lay = self._layout_map().get(str(playlist["id"]))
+        if lay is None:
+            return None
+        rank = {}
+        for position, tid in enumerate(ordered_ids):
+            rank.setdefault(str(tid), position)
+        self._rank_map()[str(playlist["id"])] = rank
+        work = lay if execute else copy.deepcopy(lay)
+        work["dry"] = not execute
+        work["stats"] = dict.fromkeys(("adds", "moves", "cascades", "created", "dedupe"), 0)
+        work["stats"]["dedupe"] = self._dedupe(work, removal_budget)
+        if execute:
+            work["stats"].update(adds=len(pending_ids), restamped=self._refresh_markers(work))
+        else:
+            for tid in sorted((str(t) for t in pending_ids), key=lambda t: rank.get(t, len(rank))):
+                self._place(work, tid, self._insert_index(work, tid, rank))
+        return dict(work["stats"])
+
+    def _dedupe(self, lay, budget):
+        """Delete copies of a track held by more than one shard, keeping the earliest shard's."""
+        seen, extras = set(), []
+        for shard in lay["shards"]:
+            extras += [(shard, e) for e in shard["entries"] if e["id"] in seen]
+            seen.update(e["id"] for e in shard["entries"])
+        for shard, entry in extras[:budget]:
+            if lay["dry"]:
+                log_note(f'would remove duplicate {entry["id"]} from "{shard["name"]}"', tag=self.tag)
+            else:
+                log_remove(f'duplicate {entry["id"]} from "{shard["name"]}"', dry=False, tag=self.tag)
+            self._op_delete(lay, shard, entry)
+        if len(extras) > budget:
+            log_warn(f"{len(extras) - budget} duplicate track(s) across shards left for a later pass "
+                     "(removal budget used)", tag=self.tag)
+        return min(len(extras), budget)
+
+    @staticmethod
+    def _insert_index(lay, tid, rank):
+        """Logical position for `tid`: just after the nearest lower-ranked track present, else the end."""
+        entries = [e for shard in lay["shards"] for e in shard["entries"]]
+        if len(lay["shards"]) == 1 or tid not in rank:
+            return len(entries)
+        best, at = None, -1
+        for index, entry in enumerate(entries):
+            other = rank.get(entry["id"])
+            if other is not None and other < rank[tid] and (best is None or other > best):
+                best, at = other, index
+        return at + 1
+
+    def _locate(self, lay, index):
+        """(shard index, position) for a logical index; a full shard spills the end slot forward."""
+        limit = self._limit(lay)
+        for k, shard in enumerate(lay["shards"]):
+            size = len(shard["entries"])
+            if index < size or (index == size and size < limit):
+                return k, index
+            if index == size and not self._spill_exists(lay, k):
+                return self._spill(lay, k), 0
+            index -= size
+        last = len(lay["shards"]) - 1
+        return last, len(lay["shards"][last]["entries"])
+
+    @staticmethod
+    def _spill_exists(lay, k):
+        shards = lay["shards"]
+        return k + 1 < len(shards) and shards[k + 1]["n"] == shards[k]["n"] + 1
+
+    def _spill(self, lay, k):
+        """Index of the shard after `k` that takes its overflow, created when missing."""
+        if not self._spill_exists(lay, k):
+            self._op_create_shard(lay, k, lay["shards"][k]["n"] + 1)
+        return k + 1
+
+    def _place(self, lay, tid, index):
+        """Put `tid` at logical `index`, cascading or creating shards as needed; False if Qobuz refuses it.
+
+        An unexplained 400 on a well-filled shard is taken as a lower Qobuz cap: retry once
+        with it, and persist it in shard 1's marker only if the retry succeeds."""
+        try:
+            return self._place_at(lay, tid, index)
+        except QobuzRequestRejected as exc:
+            size = getattr(exc, "shard_size", None)
+            if exc.status != 400 or size is None or not max(1, self._cap // 4) <= size < self._effective_cap(lay):
+                raise
+            previous = lay.get("cap")
+            log_warn(f"Qobuz refused an add at {size} tracks; treating {size} as this playlist's cap",
+                     tag=self.tag)
+            lay["cap"] = size
+            try:
+                placed = self._place_at(lay, tid, index)
+            except Exception:
+                lay["cap"] = previous
+                raise
+            if placed:
+                self._sync_marker(lay, lay["shards"][0])
+            return placed
+
+    def _place_at(self, lay, tid, index):
+        while True:
+            k, at = self._locate(lay, index)
+            shard = lay["shards"][k]
+            before = len(shard["entries"])
+            if before >= self._limit(lay):
+                self._cascade_out(lay, k)
+                continue
+            if lay["dry"]:
+                log_note(f'would add {tid} to "{shard["name"]}" at {at + 1}', tag=self.tag)
+            try:
+                lazy = len(lay["shards"]) == 1 and at >= before and before + 1 < self._limit(lay)
+                entry = self._op_append(lay, shard, tid, lazy=lazy)
+            except QobuzRequestRejected as exc:
+                if exc.status == 400 and self._track_unavailable(tid):
+                    log_warn(f"Qobuz refused track {tid}: {exc}", tag=self.tag)
+                    return False
+                exc.shard_size = before
+                raise
+            lay["stats"]["adds"] += 1
+            if at < before:
+                lay["stats"]["moves"] += 1
+                self._op_move(lay, shard, entry, at + 1)
+            return True
+
+    def _cascade_out(self, lay, k):
+        """Move shard k's last track to the front of the next shard (add there first, then delete here)."""
+        shard = lay["shards"][k]
+        self._resolve(lay, shard)
+        last = shard["entries"][-1]
+        t = self._spill(lay, k)
+        target = lay["shards"][t]
+        if len(target["entries"]) >= self._limit(lay):
+            self._cascade_out(lay, t)
+        lay["stats"]["cascades"] += 1
+        if lay["dry"]:
+            log_note(f'would cascade {last["id"]} from "{shard["name"]}" to the front of "{target["name"]}"',
+                     tag=self.tag)
+        if not any(e["id"] == last["id"] for e in target["entries"]):
+            self._resolve(lay, target)
+            before = len(target["entries"])
+            entry = self._op_append(lay, target, last["id"])
+            if before:
+                self._op_move(lay, target, entry, 1, note=False)
+        self._op_delete(lay, shard, last)
+
+    def _op_create_shard(self, lay, after_index, n):
+        shards = lay["shards"]
+        name = f'{shards[0]["name"]} ({n})'
+        shard = {"id": f"new-{n}", "name": name, "n": n, "description": "", "entries": []}
+        shard["description"] = self._describe(lay, shard, shards)
+        lay["stats"]["created"] += 1
+        if lay["dry"]:
+            log_note(f'would create shard "{name}"', tag=self.tag)
+        else:
+            created = self._request("POST", "playlist/create", params={
+                "name": name, "description": shard["description"], "is_public": _flag(lay.get("public"))})
+            shard["id"] = str(created["id"])
+            polite_sleep(0.4)
+            log_note(f'created shard "{name}"', tag=self.tag)
+        shards.insert(after_index + 1, shard)
+        if len(shards) == 2:
+            self._sync_marker(lay, shards[0])
+
+    def _op_append(self, lay, shard, tid, *, lazy=False):
+        """Add `tid` at the end of `shard` and return its entry. With `lazy` the
+        playlist_track_id is not fetched yet (see _resolve)."""
+        entries = shard["entries"]
+        if lay["dry"]:
+            entries.append({"id": tid, "relationship_id": None, "release_date": None})
+            return entries[-1]
+        before = len(entries)
+        self._request("POST", "playlist/addTracks",
+                      params={"playlist_id": shard["id"], "track_ids": tid, "no_duplicate": "true"})
+        polite_sleep(0.3)
+        if lazy:
+            entries.append({"id": tid, "relationship_id": None, "release_date": None,
+                            "_shard_id": shard["id"], "_lazy": True})
+            return entries[-1]
+        fresh = self._read_shard(shard["id"], before, 50)
+        entry = next((row for row in reversed(fresh) if row["id"] == tid), None)
+        if entry is not None:
+            entries.append(_tag_entries([entry], shard["id"])[0])
+            return entry
+        entries[:] = _tag_entries(self._read_shard(shard["id"]), shard["id"])
+        entry = next((row for row in reversed(entries) if row["id"] == tid), None)
+        if entry is None:
+            raise RuntimeError(f"Qobuz did not return the playlist_track_id for track {tid}")
+        return entry
+
+    def _op_move(self, lay, shard, entry, insert_before, *, note=True):
+        entries = shard["entries"]
+        origin = next(i for i, e in enumerate(entries) if e is entry)
+        target = insert_before - 1 - (origin < insert_before - 1)
+        if lay["dry"]:
+            if note:
+                log_note(f'would move {entry["id"]} to position {target + 1} in "{shard["name"]}"', tag=self.tag)
+        else:
+            self.move_tracks(shard["id"], [entry["relationship_id"]], insert_before)
+        entries.pop(origin)
+        entries.insert(target, entry)
+
+    def _op_delete(self, lay, shard, entry):
+        if not lay["dry"]:
+            self._request("POST", "playlist/deleteTracks",
+                          params={"playlist_id": shard["id"], "playlist_track_ids": str(entry["relationship_id"])})
+            polite_sleep(0.3)
+        shard["entries"][:] = [e for e in shard["entries"] if e is not entry]
+
+    def _resolve(self, lay, shard):
+        """Re-read a shard whose entries were added without their playlist_track_id."""
+        if not lay["dry"] and any(e.get("_lazy") for e in shard["entries"]):
+            shard["entries"][:] = _tag_entries(self._read_shard(shard["id"]), shard["id"])
+
+    def _describe(self, lay, shard, shards):
+        """Description for a shard: its own text (shard 1) or "Part n" text, plus the marker line."""
+        first = shards[0]
+        text = _strip_marker(shard["description"])
+        if not text and shard is not first:
+            text = f'Part {shard["n"]} of "{first["name"]}".'
+        marker = _format_marker(first["id"], shard["n"], lay.get("cap") if shard is first else None,
+                                _years_range(shard["entries"]), _today())
+        return f"{text}\n\n{marker}" if text else marker
+
+    def _sync_marker(self, lay, shard):
+        """Rewrite the shard's marker when its group, number, cap or year range changed. True if it did."""
+        self._resolve(lay, shard)
+        description = self._describe(lay, shard, lay["shards"])
+        if _same_marker(_marker_line(shard["description"]), _marker_line(description)):
+            return False
+        if not lay["dry"]:
+            self._request("POST", "playlist/update",
+                          params={"playlist_id": shard["id"], "description": description})
+            polite_sleep(0.3)
+        shard["description"] = description
+        return True
+
+    def _refresh_markers(self, lay):
+        """Re-stamp every shard of a group of two or more whose marker is missing or outdated."""
+        if len(lay["shards"]) < 2:
+            return 0
+        return sum(self._sync_marker(lay, shard) for shard in list(lay["shards"]))
