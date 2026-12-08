@@ -1359,6 +1359,18 @@ def mirror_pair(target, sp_tracks, sp_playlist, tgt_playlist, cache, songs, *, e
             held_back = held_removals(target.name, name, removals, max_removals)
             removals_skipped, removals, guard = len(removals), [], True
 
+    arrange = getattr(target, "arrange_source_order", None)
+    if callable(arrange) and not is_favorite_resource:
+        queued = {id(item[3]): item[0] for item in additions}
+        ordered_ids = []
+        for track in sp_tracks:
+            if id(track) in queued:
+                ordered_ids.append(queued[id(track)])
+            elif (match := current_by_source.get(id(track))) is not None and match[0] is not None:
+                ordered_ids.append(match[0])
+        arrange(tgt_playlist, ordered_ids, [item[0] for item in additions],
+                execute=execute, removal_budget=max(0, max_removals - len(removals)))
+
     if execute:
         if additions or removals:
             # Invalidate before the first provider write: a batched/ordered add
