@@ -1269,7 +1269,7 @@ class QobuzTarget(MirrorTarget):
         with it (the position is chosen again under the lower limit), and persist it in
         shard 1's marker only if the retry succeeds."""
         try:
-            return self._place_at(lay, tid, self._insert_index(lay, tid, rank, self._ranked(lay, incoming)))
+            return self._place_at(lay, tid, self._index(lay, tid, rank, incoming))
         except QobuzRequestRejected as exc:
             size = getattr(exc, "shard_size", None)
             if exc.status != 400 or size is None or not max(1, self._cap // 4) <= size < self._effective_cap(lay):
@@ -1279,7 +1279,7 @@ class QobuzTarget(MirrorTarget):
                      tag=self.tag)
             lay["cap"] = size
             try:
-                placed = self._place_at(lay, tid, self._insert_index(lay, tid, rank, self._ranked(lay, incoming)))
+                placed = self._place_at(lay, tid, self._index(lay, tid, rank, incoming))
             except Exception:
                 lay["cap"] = previous
                 raise
@@ -1287,7 +1287,21 @@ class QobuzTarget(MirrorTarget):
                 self._sync_marker(lay, lay["shards"][0])
             return placed
 
+    def _index(self, lay, tid, rank, incoming):
+        """`tid`'s insert index. A full lone shard is about to spill into shard 2: first put its
+        entries in source order, since under-cap passes appended without regard to rank."""
+        shard = lay["shards"][0]
+        if len(lay["shards"]) == 1 and len(shard["entries"]) >= self._limit(lay):
+            self._resolve(lay, shard)
+            wanted = sorted(shard["entries"], key=lambda e: (e["id"] not in rank, rank.get(e["id"], 0)))
+            for at, entry in enumerate(wanted):
+                if shard["entries"][at] is not entry:
+                    lay["stats"]["moves"] += 1
+                    self._op_move(lay, shard, entry, at + 1)
+        return self._insert_index(lay, tid, rank, self._ranked(lay, incoming))
+
     def _place_at(self, lay, tid, index):
+        start = list(lay["shards"])
         while True:
             k, at = self._locate(lay, index)
             shard = lay["shards"][k]
@@ -1303,6 +1317,8 @@ class QobuzTarget(MirrorTarget):
             except QobuzRequestRejected as exc:
                 if exc.status == 400 and self._track_unavailable(tid):
                     log_warn(f"Qobuz refused track {tid}: {exc}", tag=self.tag)
+                    if not shard["entries"] and all(s is not shard for s in start):
+                        self._drop_shard(lay, shard)
                     return False
                 exc.shard_size = before
                 raise
@@ -1361,7 +1377,24 @@ class QobuzTarget(MirrorTarget):
             log_note(f'created shard "{name}"', tag=self.tag)
         shards.insert(after_index + 1, shard)
         if len(shards) == 2:
+            lay["unsharded"] = shards[0]["description"]
             self._sync_marker(lay, shards[0])
+
+    def _drop_shard(self, lay, shard):
+        """Delete a shard this write created empty, and shard 1's marker if it was the only other."""
+        if not lay["dry"]:
+            self._request("POST", "playlist/delete", params={"playlist_id": shard["id"]})
+            polite_sleep(0.3)
+            log_note(f'deleted empty shard "{shard["name"]}"', tag=self.tag)
+        lay["shards"].remove(shard)
+        lay["stats"]["created"] -= 1
+        first = lay["shards"][0]
+        if len(lay["shards"]) == 1 and first["description"] != lay.get("unsharded", first["description"]):
+            if not lay["dry"]:
+                self._request("POST", "playlist/update",
+                              params={"playlist_id": first["id"], "description": lay["unsharded"]})
+                polite_sleep(0.3)
+            first["description"] = lay["unsharded"]
 
     def _op_append(self, lay, shard, tid, *, lazy=False, undo=False):
         """Add `tid` at the end of `shard` and return its entry. With `lazy` the

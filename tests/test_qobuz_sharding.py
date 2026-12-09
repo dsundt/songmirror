@@ -196,6 +196,9 @@ class FakeQobuz:
                               if str(e["playlist_track_id"]) not in doomed]
         return self._summary(playlist)
 
+    def _playlist_delete(self, args):
+        return {"status": "success", "id": self.playlists.pop(self._playlist(args)["id"])["id"]}
+
     def _playlist_updateTracksPosition(self, args):
         """Move the listed entries before the entry at 1-based ``insert_before``
         as the list stood before the move; past the end means to the end."""
@@ -1020,3 +1023,42 @@ def test_a_positioned_add_whose_entry_cannot_be_read_back_is_undone(filled, monk
     mark = fake.mark()
     assert sync(make_target(fake), "X", wanted)["added"] == 0
     assert fake.writes_since(mark) == []
+
+
+# --------------------------------------------------------------------------- #
+# Review follow-ups, third round (PR #1)
+# --------------------------------------------------------------------------- #
+
+def test_an_out_of_order_under_cap_playlist_is_reordered_when_it_becomes_sharded(env):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(3)
+    sync(make_target(fake), "X", tids)
+    new = fake.add_track(200, "1950-01-01")  # sorts before everything
+    sync(make_target(fake), "X", [new] + tids)  # under the cap: appended, not moved
+    assert fake.ids(fake.named("X")["id"]) == tids + [new]
+    more = [fake.add_track(301, "2030-01-01"), fake.add_track(302, "2031-01-01")]
+    wanted = [new] + tids + more
+
+    sync(make_target(fake), "X", wanted)  # 4 + 2 > 5: the group becomes sharded
+
+    assert sizes(fake, "X") == [5, 1]
+    assert logical(fake, "X") == wanted
+    mark = fake.mark()
+    assert sync(make_target(fake), "X", wanted)["added"] == 0
+    assert fake.writes_since(mark) == []
+
+
+def test_a_refused_add_does_not_leave_an_empty_new_shard(env):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(5)
+    sync(make_target(fake), "X", tids, description="Just a mix")
+    gone = fake.add_track(301, "2030-01-01")
+    fake.unavailable.add(gone)
+    mark = fake.mark()
+
+    sync(make_target(fake), "X", tids + [gone])  # shard 2 is created, then the add is refused
+
+    assert len(fake.writes_since(mark, "playlist/create")) == 1
+    assert [p["name"] for p in fake.playlists.values()] == ["X"]
+    assert fake.named("X")["description"] == "Just a mix"
+    assert fake.ids(fake.named("X")["id"]) == tids
