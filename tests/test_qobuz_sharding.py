@@ -766,3 +766,34 @@ def test_a_hook_failure_after_a_delete_drops_the_cached_playlist_ledger(pipeline
 
     assert fake.ids(two["id"]).count(tids[1]) == 0  # the delete landed before the failure
     assert archive.get_playlist_detail_cache(pipeline, "qobuz", str(one["id"])) is None
+
+
+def test_making_a_public_group_private_changes_every_shard_and_later_shards(filled):
+    fake, _tids = filled
+    for shard in shards(fake, "X"):
+        shard["is_public"] = True
+    target = make_target(fake)
+    group = target.list_playlists()["x"]
+    target.playlist_tracks(group)  # the layout a sync pass would hold
+
+    target.update_details(group, {"public": False})
+
+    assert [s["is_public"] for s in shards(fake, "X")] == [False, False, False]
+    target.add(group, fake.add_tracks(4, first=401))  # overflows into a new "X (4)"
+    assert [s["name"] for s in shards(fake, "X")][-1] == "X (4)"
+    assert [s["is_public"] for s in shards(fake, "X")] == [False] * 4
+
+
+def test_a_visibility_change_reports_a_shard_it_could_not_update(filled):
+    fake, _tids = filled
+    one, two, three = shards(fake, "X")
+    for shard in (one, two, three):
+        shard["is_public"] = True
+    target = make_target(fake)
+    group = target.list_playlists()["x"]
+    del fake.playlists[three["id"]]
+
+    with pytest.raises(RuntimeError, match=r'1 shard\(s\): "X \(3\)"'):
+        target.update_details(group, {"public": False})
+
+    assert (one["is_public"], two["is_public"]) == (False, False)

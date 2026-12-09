@@ -481,6 +481,23 @@ class QobuzTarget(MirrorTarget):
         if "public" in changes:
             params["is_public"] = _flag(changes["public"])
         self._request("POST", "playlist/update", params=params)
+        if "public" in changes:
+            self._update_shard_visibility(playlist, bool(changes["public"]))
+
+    def _update_shard_visibility(self, playlist, public):
+        """Give shards 2..N the visibility just set on shard 1, and remember it for new shards."""
+        lay = self._layout_map().get(str(self.playlist_id(playlist)))
+        if lay:
+            lay["public"] = public
+        failed = []
+        for shard in (playlist.get("_shards") or [])[1:]:
+            try:
+                self._request("POST", "playlist/update",
+                              params={"playlist_id": str(shard["id"]), "is_public": _flag(public)})
+            except Exception as exc:
+                failed.append(f'"{shard.get("name")}" ({exc})')
+        if failed:
+            raise RuntimeError(f"Qobuz kept the old visibility on {len(failed)} shard(s): {'; '.join(failed)}")
 
     def playlist_public(self, playlist):
         public = playlist.get("is_public")
