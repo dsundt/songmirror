@@ -1354,8 +1354,12 @@ class QobuzTarget(MirrorTarget):
                     raise
             return True
 
-    def _cascade_out(self, lay, k):
-        """Move shard k's last track to the front of the next shard (add there first, then delete here)."""
+    def _cascade_out(self, lay, k, _parked=0):
+        """Move shard k's last track to the front of the next shard (add there first, then delete here).
+
+        A track Qobuz has since removed from its catalogue still sits in the playlist but cannot be
+        added anywhere; it is parked at the front of its own shard (where an unranked track sorts
+        anyway) and the next-to-last track cascades instead."""
         shard = lay["shards"][k]
         self._resolve(lay, shard)
         last = shard["entries"][-1]
@@ -1370,7 +1374,17 @@ class QobuzTarget(MirrorTarget):
         if not any(e["id"] == last["id"] for e in target["entries"]):
             self._resolve(lay, target)
             before = len(target["entries"])
-            entry = self._op_append(lay, target, last["id"])
+            try:
+                entry = self._op_append(lay, target, last["id"])
+            except QobuzRequestRejected as exc:
+                if (exc.status != 400 or lay["dry"] or _parked >= len(shard["entries"]) - 1
+                        or not self._track_unavailable(last["id"])):
+                    raise
+                log_warn(f'track {last["id"]} is gone from the Qobuz catalogue; parking it at the front of '
+                         f'"{shard["name"]}" instead of moving it to the next playlist', tag=self.tag)
+                lay["stats"]["cascades"] -= 1
+                self._op_move(lay, shard, last, 1, note=False)
+                return self._cascade_out(lay, k, _parked + 1)
             if before:
                 self._op_move(lay, target, entry, 1, note=False)
             if not lay["dry"]:  # a removal planned from the pre-pass read must follow the track

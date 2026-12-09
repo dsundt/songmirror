@@ -361,6 +361,25 @@ def test_mid_list_insert_cascades_one_track_across_each_full_boundary(filled):
     assert fake.writes_since(mark) == []
 
 
+def test_a_track_gone_from_the_catalogue_is_parked_not_cascaded(filled):
+    """A dead track (404 on lookup, 400 on add) at a shard's tail must not stop a cascade."""
+    fake, tids = filled
+    shard1 = shards(fake, "X")[0]
+    ghost = fake.ids(shard1["id"])[-1]
+    del fake.catalog[str(ghost)]  # Qobuz dropped it; the playlist entry stays
+    new = fake.add_track(200, "1971-06-01")
+    wanted = [t for t in by_date(fake, [t for t in tids if t != ghost] + [new])]
+    mark = fake.mark()
+
+    sync(make_target(fake), "X", wanted + [ghost])
+
+    first = fake.ids(shards(fake, "X")[0]["id"])
+    assert first[0] == ghost                      # parked at the front of its own shard
+    assert new in logical(fake, "X")
+    assert sorted(logical(fake, "X")) == sorted(tids + [new])  # nothing lost, nothing duplicated
+    assert all(len(fake.ids(s["id"])) <= 5 for s in shards(fake, "X"))
+
+
 def test_append_at_the_end_lands_in_the_last_shard_without_moves(filled):
     fake, tids = filled
     new = fake.add_track(300, "2030-01-01")
