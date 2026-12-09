@@ -1054,8 +1054,9 @@ class QobuzTarget(MirrorTarget):
         ids = [str(target_id) for target_id in target_ids]
         rank = self._rank_map().get(str(playlist["id"]), {})
         placed = set()
-        for tid in sorted(dict.fromkeys(ids), key=lambda t: (t not in rank, rank.get(t, 0))):
-            if self._place(lay, tid, self._insert_index(lay, tid, rank)):
+        queue = sorted(dict.fromkeys(ids), key=lambda t: (t not in rank, rank.get(t, 0)))
+        for left, tid in enumerate(queue):
+            if self._place(lay, tid, self._insert_index(lay, tid, rank, self._ranked(lay, len(queue) - left))):
                 placed.add(tid)
         self._refresh_markers(lay)
         return [tid for tid in ids if tid in placed]
@@ -1174,8 +1175,9 @@ class QobuzTarget(MirrorTarget):
         if execute:
             work["stats"].update(adds=len(pending_ids), restamped=self._refresh_markers(work))
         else:
-            for tid in sorted((str(t) for t in pending_ids), key=lambda t: rank.get(t, len(rank))):
-                self._place(work, tid, self._insert_index(work, tid, rank))
+            queue = sorted(dict.fromkeys(str(t) for t in pending_ids), key=lambda t: rank.get(t, len(rank)))
+            for left, tid in enumerate(queue):
+                self._place(work, tid, self._insert_index(work, tid, rank, self._ranked(work, len(queue) - left)))
         return dict(work["stats"])
 
     def _dedupe(self, lay, budget):
@@ -1195,11 +1197,15 @@ class QobuzTarget(MirrorTarget):
                      "(removal budget used)", tag=self.tag)
         return min(len(extras), budget)
 
+    def _ranked(self, lay, incoming):
+        """Source ranks apply to a group of two or more shards, or to a write that will create shard 2."""
+        return len(lay["shards"]) > 1 or len(lay["shards"][0]["entries"]) + incoming > self._limit(lay)
+
     @staticmethod
-    def _insert_index(lay, tid, rank):
+    def _insert_index(lay, tid, rank, ranked):
         """Logical position for `tid`: just after the nearest lower-ranked track present, else the end."""
         entries = [e for shard in lay["shards"] for e in shard["entries"]]
-        if len(lay["shards"]) == 1 or tid not in rank:
+        if not ranked or tid not in rank:
             return len(entries)
         best, at = None, -1
         for index, entry in enumerate(entries):

@@ -845,3 +845,27 @@ def test_a_removal_follows_a_track_the_same_pass_cascaded_into_the_next_shard(fi
     mark = fake.mark()
     assert sync(make_target(fake), "X", wanted)["removed"] == 0
     assert fake.writes_since(mark) == []
+
+
+@pytest.mark.parametrize("execute", [True, False])
+def test_an_insert_that_creates_shard_two_lands_at_its_source_position(env, execute):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(5)  # exactly the fill limit, one shard
+    sync(make_target(fake), "X", tids)
+    new = fake.add_track(200, "1971-06-01")
+    wanted = by_date(fake, tids + [new])
+    assert wanted.index(new) == 2
+    messages = []
+
+    with capture_events(lambda event: messages.append(event.message)):
+        sync(make_target(fake), "X", wanted, execute=execute)
+
+    if not execute:
+        assert any(f'would add {new} to "X" at 3' in m for m in messages)
+        return
+    assert [s["name"] for s in shards(fake, "X")] == ["X", "X (2)"]
+    assert logical(fake, "X") == wanted
+    assert sizes(fake, "X") == [5, 1]
+    mark = fake.mark()
+    assert sync(make_target(fake), "X", wanted)["added"] == 0
+    assert fake.writes_since(mark) == []
