@@ -993,3 +993,30 @@ def test_a_learned_lower_capacity_places_a_mid_list_insert_by_source_rank(env):
     mark = fake.mark()
     assert sync(make_target(fake), "X", wanted)["added"] == 0
     assert fake.writes_since(mark) == []
+
+
+def test_a_positioned_add_whose_entry_cannot_be_read_back_is_undone(filled, monkeypatch):
+    fake, tids = filled
+    one = shards(fake, "X")[0]
+    new = fake.add_track(200, "1971-06-01")
+    wanted = by_date(fake, tids + [new])
+    real_get = FakeQobuz._playlist_get
+
+    def tail_read_fails(self, args):  # the read-back after the add of `new` (shard 1 holds 4)
+        if int(args["playlist_id"]) == one["id"] and str(args.get("offset")) == "4":
+            raise Reject(503, "temporarily unavailable")
+        return real_get(self, args)
+
+    monkeypatch.setattr(qobuz.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(FakeQobuz, "_playlist_get", tail_read_fails)
+    with pytest.raises(qobuz.TargetTransientError):
+        sync(make_target(fake), "X", wanted)  # the add of `new` lands, its read-back does not
+    assert new not in logical(fake, "X")
+    monkeypatch.setattr(FakeQobuz, "_playlist_get", real_get)
+
+    sync(make_target(fake), "X", wanted)
+
+    assert logical(fake, "X") == wanted
+    mark = fake.mark()
+    assert sync(make_target(fake), "X", wanted)["added"] == 0
+    assert fake.writes_since(mark) == []

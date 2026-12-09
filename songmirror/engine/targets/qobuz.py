@@ -1299,7 +1299,7 @@ class QobuzTarget(MirrorTarget):
                 log_note(f'would add {tid} to "{shard["name"]}" at {at + 1}', tag=self.tag)
             try:
                 lazy = len(lay["shards"]) == 1 and at >= before and before + 1 < self._limit(lay)
-                entry = self._op_append(lay, shard, tid, lazy=lazy)
+                entry = self._op_append(lay, shard, tid, lazy=lazy, undo=at < before)
             except QobuzRequestRejected as exc:
                 if exc.status == 400 and self._track_unavailable(tid):
                     log_warn(f"Qobuz refused track {tid}: {exc}", tag=self.tag)
@@ -1363,9 +1363,10 @@ class QobuzTarget(MirrorTarget):
         if len(shards) == 2:
             self._sync_marker(lay, shards[0])
 
-    def _op_append(self, lay, shard, tid, *, lazy=False):
+    def _op_append(self, lay, shard, tid, *, lazy=False, undo=False):
         """Add `tid` at the end of `shard` and return its entry. With `lazy` the
-        playlist_track_id is not fetched yet (see _resolve)."""
+        playlist_track_id is not fetched yet (see _resolve). With `undo`, an add whose
+        entry cannot be read back is deleted again before the read error is raised."""
         entries = shard["entries"]
         if lay["dry"]:
             entries.append({"id": tid, "relationship_id": None, "release_date": None})
@@ -1378,16 +1379,33 @@ class QobuzTarget(MirrorTarget):
             entries.append({"id": tid, "relationship_id": None, "release_date": None,
                             "_shard_id": shard["id"], "_lazy": True})
             return entries[-1]
-        fresh = self._read_shard(shard["id"], before, 50)
-        entry = next((row for row in reversed(fresh) if row["id"] == tid), None)
-        if entry is not None:
-            entries.append(_tag_entries([entry], shard["id"])[0])
-            return entry
-        entries[:] = _tag_entries(self._read_shard(shard["id"]), shard["id"])
+        try:
+            fresh = self._read_shard(shard["id"], before, 50)
+            entry = next((row for row in reversed(fresh) if row["id"] == tid), None)
+            if entry is not None:
+                entries.append(_tag_entries([entry], shard["id"])[0])
+                return entry
+            entries[:] = _tag_entries(self._read_shard(shard["id"]), shard["id"])
+        except Exception:
+            if undo:
+                self._undo_unread_add(shard, tid)
+            raise
         entry = next((row for row in reversed(entries) if row["id"] == tid), None)
         if entry is None:
             raise RuntimeError(f"Qobuz did not return the playlist_track_id for track {tid}")
         return entry
+
+    def _undo_unread_add(self, shard, tid):
+        """Best effort: delete a positioned add whose entry could not be read back. Left at the
+        tail, a later pass would find it present and never move it; deleted, it is added again."""
+        try:
+            landed = [str(row["relationship_id"]) for row in self._read_shard(shard["id"]) if row["id"] == tid]
+            if landed:
+                self._request("POST", "playlist/deleteTracks",
+                              params={"playlist_id": shard["id"], "playlist_track_ids": ",".join(landed)})
+        except Exception as undo:
+            log_warn(f'could not undo the add of {tid} to "{shard["name"]}" after its entry could not be '
+                     f"read back; it stays at the end of the shard ({undo})", tag=self.tag)
 
     def _op_move(self, lay, shard, entry, insert_before, *, note=True):
         entries = shard["entries"]
