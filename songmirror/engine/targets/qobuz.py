@@ -1057,8 +1057,11 @@ class QobuzTarget(MirrorTarget):
             return self._add_plain(playlist, target_ids)
         ids = [str(target_id) for target_id in target_ids]
         rank = self._rank_map().get(str(playlist["id"]), {})
-        placed = set()
-        queue = sorted(dict.fromkeys(ids), key=lambda t: (t not in rank, rank.get(t, 0)))
+        # Already in some shard: Qobuz's no_duplicate only sees one shard, so skip it
+        # here and report it accepted, as the single-playlist add did.
+        placed = {e["id"] for shard in lay["shards"] for e in shard["entries"]} & set(ids)
+        queue = sorted(dict.fromkeys(t for t in ids if t not in placed),
+                       key=lambda t: (t not in rank, rank.get(t, 0)))
         for left, tid in enumerate(queue):
             if self._place(lay, tid, self._insert_index(lay, tid, rank, self._ranked(lay, len(queue) - left))):
                 placed.add(tid)

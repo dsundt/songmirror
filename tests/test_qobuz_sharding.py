@@ -944,3 +944,16 @@ def test_a_partly_failed_privacy_change_reads_as_mixed_and_can_be_retried(filled
     assert [s["is_public"] for s in shards(fake, "X")] == [False, False, False]
     sent = [r[2]["is_public"] for r in fake.writes_since(mark, "playlist/update")]
     assert sent and set(sent) == {"false"}  # shard 1 is never republished
+
+
+def test_a_track_already_in_another_shard_is_not_added_again(env):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(6)
+    target = make_target(fake)
+    playlist = target.create({"name": "X", "description": ""})
+
+    results = [target.add(playlist, [tid]) for tid in tids[:5] + [tids[0], tids[5]]]  # one id per call
+
+    assert results[5] == [tids[0]]  # accepted as present, like the single-playlist add
+    assert sizes(fake, "X") == [5, 1]
+    assert logical(fake, "X") == tids
