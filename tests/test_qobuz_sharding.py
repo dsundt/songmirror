@@ -957,3 +957,20 @@ def test_a_track_already_in_another_shard_is_not_added_again(env):
     assert results[5] == [tids[0]]  # accepted as present, like the single-playlist add
     assert sizes(fake, "X") == [5, 1]
     assert logical(fake, "X") == tids
+
+
+def test_a_learned_lower_capacity_places_a_mid_list_insert_by_source_rank(env):
+    fake = FakeQobuz(hard_cap=3)  # configured cap is 5, Qobuz really allows 3
+    tids = fake.add_tracks(3)
+    sync(make_target(fake), "X", tids)
+    new = fake.add_track(200, "1967-06-01")
+    wanted = by_date(fake, tids + [new])
+    assert wanted.index(new) == 1
+
+    sync(make_target(fake), "X", wanted)
+
+    assert sizes(fake, "X") == [3, 1]
+    assert logical(fake, "X") == wanted
+    mark = fake.mark()
+    assert sync(make_target(fake), "X", wanted)["added"] == 0
+    assert fake.writes_since(mark) == []

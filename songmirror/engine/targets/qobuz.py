@@ -1063,7 +1063,7 @@ class QobuzTarget(MirrorTarget):
         queue = sorted(dict.fromkeys(t for t in ids if t not in placed),
                        key=lambda t: (t not in rank, rank.get(t, 0)))
         for left, tid in enumerate(queue):
-            if self._place(lay, tid, self._insert_index(lay, tid, rank, self._ranked(lay, len(queue) - left))):
+            if self._place(lay, tid, rank, len(queue) - left):
                 placed.add(tid)
         self._refresh_markers(lay)
         return [tid for tid in ids if tid in placed]
@@ -1184,7 +1184,7 @@ class QobuzTarget(MirrorTarget):
         else:
             queue = sorted(dict.fromkeys(str(t) for t in pending_ids), key=lambda t: rank.get(t, len(rank)))
             for left, tid in enumerate(queue):
-                self._place(work, tid, self._insert_index(work, tid, rank, self._ranked(work, len(queue) - left)))
+                self._place(work, tid, rank, len(queue) - left)
         return dict(work["stats"])
 
     def _dedupe(self, lay, budget):
@@ -1245,13 +1245,15 @@ class QobuzTarget(MirrorTarget):
             self._op_create_shard(lay, k, lay["shards"][k]["n"] + 1)
         return k + 1
 
-    def _place(self, lay, tid, index):
-        """Put `tid` at logical `index`, cascading or creating shards as needed; False if Qobuz refuses it.
+    def _place(self, lay, tid, rank, incoming):
+        """Put `tid` at its source-order position, cascading or creating shards as needed; False if
+        Qobuz refuses it. `incoming` counts the tracks this write still has to place, `tid` included.
 
         An unexplained 400 on a well-filled shard is taken as a lower Qobuz cap: retry once
-        with it, and persist it in shard 1's marker only if the retry succeeds."""
+        with it (the position is chosen again under the lower limit), and persist it in
+        shard 1's marker only if the retry succeeds."""
         try:
-            return self._place_at(lay, tid, index)
+            return self._place_at(lay, tid, self._insert_index(lay, tid, rank, self._ranked(lay, incoming)))
         except QobuzRequestRejected as exc:
             size = getattr(exc, "shard_size", None)
             if exc.status != 400 or size is None or not max(1, self._cap // 4) <= size < self._effective_cap(lay):
@@ -1261,7 +1263,7 @@ class QobuzTarget(MirrorTarget):
                      tag=self.tag)
             lay["cap"] = size
             try:
-                placed = self._place_at(lay, tid, index)
+                placed = self._place_at(lay, tid, self._insert_index(lay, tid, rank, self._ranked(lay, incoming)))
             except Exception:
                 lay["cap"] = previous
                 raise
