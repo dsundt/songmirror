@@ -894,3 +894,23 @@ def test_a_retry_after_a_failed_move_places_the_track_at_its_source_position(fil
     mark = fake.mark()
     assert sync(make_target(fake), "X", wanted)["added"] == 0
     assert fake.writes_since(mark) == []
+
+
+# --------------------------------------------------------------------------- #
+# Review follow-ups, second round (PR #1)
+# --------------------------------------------------------------------------- #
+
+def test_an_empty_source_holds_cross_shard_dedupe_deletes_too(pipeline):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(12)
+    added = {tid: "2024-01-01" for tid in tids}
+    _mirror(fake, pipeline, _source(fake, tids, added))
+    _one, two, _three = shards(fake, "X")
+    fake.inject(two["id"], tids[1])
+    mark = fake.mark()
+
+    stats = _mirror(fake, pipeline, [])  # the source read back empty; max_removals is 25
+
+    assert stats["removed"] == 0
+    assert fake.writes_since(mark, "playlist/deleteTracks") == []
+    assert fake.ids(two["id"]).count(tids[1]) == 1

@@ -1379,8 +1379,10 @@ def mirror_pair(target, sp_tracks, sp_playlist, tgt_playlist, cache, songs, *, e
                 ordered_ids.append(queued[id(track)])
             elif (match := current_by_source.get(id(track))) is not None and match[0] is not None:
                 ordered_ids.append(match[0])
-        arrange(tgt_playlist, ordered_ids, [item[0] for item in additions],
-                execute=execute, removal_budget=max(0, max_removals - len(removals)))
+        # A guard that holds every removal this pass holds the hook's dedupe deletes too.
+        held_all = empty_source or incomplete_metadata or (removals_skipped and not removals)
+        arrange(tgt_playlist, ordered_ids, [item[0] for item in additions], execute=execute,
+                removal_budget=0 if held_all else max(0, max_removals - len(removals)))
 
     if execute:
         if additions:
