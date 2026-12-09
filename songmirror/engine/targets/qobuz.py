@@ -1094,6 +1094,10 @@ class QobuzTarget(MirrorTarget):
         lay = self._layout_map().get(str(playlist["id"]))
         if lay is None and playlist.get("_shards") and not track.get("_shard_id"):
             lay = self._layout(playlist)  # an occurrence id alone does not say which shard holds it
+        moved = lay.get("moved", {}) if lay else {}
+        while str(entry_id) in moved:  # a cascade this pass re-added it in the next shard
+            entry_id = moved[str(entry_id)]
+            track = {**track, "relationship_id": entry_id, "_shard_id": None}
         shard = self._shard_of(lay, track) if lay else None
         if shard is not None and shard["id"] != str(playlist["id"]):
             shard_id = shard["id"]
@@ -1296,6 +1300,8 @@ class QobuzTarget(MirrorTarget):
             entry = self._op_append(lay, target, last["id"])
             if before:
                 self._op_move(lay, target, entry, 1, note=False)
+            if not lay["dry"]:  # a removal planned from the pre-pass read must follow the track
+                lay.setdefault("moved", {})[str(last["relationship_id"])] = entry["relationship_id"]
         self._op_delete(lay, shard, last)
 
     def _op_create_shard(self, lay, after_index, n):

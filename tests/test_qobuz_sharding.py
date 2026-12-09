@@ -827,3 +827,21 @@ def test_an_occurrence_removal_on_an_ordinary_playlist_stays_a_single_request(en
 
     assert [r[:2] for r in fake.requests[mark:]] == [("POST", "playlist/deleteTracks")]
     assert fake.ids(pid) == [tids[0], tids[2]]
+
+
+def test_a_removal_follows_a_track_the_same_pass_cascaded_into_the_next_shard(filled):
+    fake, tids = filled
+    new = fake.add_track(200, "1971-06-01")  # sorts into full shard 1 ...
+    gone = tids[4]  # ... whose last track is also removed at the source
+    wanted = [t for t in by_date(fake, tids + [new]) if t != gone]
+
+    result = sync(make_target(fake), "X", wanted)
+
+    assert (result["added"], result["removed"]) == (1, 1)
+    assert gone not in logical(fake, "X")
+    assert logical(fake, "X") == wanted
+    assert sizes(fake, "X") == [5, 4, 3]
+
+    mark = fake.mark()
+    assert sync(make_target(fake), "X", wanted)["removed"] == 0
+    assert fake.writes_since(mark) == []
