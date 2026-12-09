@@ -946,6 +946,25 @@ def test_a_partly_failed_privacy_change_reads_as_mixed_and_can_be_retried(filled
     assert sent and set(sent) == {"false"}  # shard 1 is never republished
 
 
+def test_rejected_tracks_that_keep_one_shard_leave_an_append_only_result(env):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(3)
+    sync(make_target(fake), "S", tids)
+    new = fake.add_track(200, "1950-01-01")  # sorts before everything
+    gone = [fake.add_track(301, "2030-01-01"), fake.add_track(302, "2031-01-01")]
+    fake.unavailable.update(gone)
+    wanted = [new] + tids + gone  # 3 + 3 > 5 predicts shard 2, but two adds are refused
+
+    sync(make_target(fake), "S", wanted)
+
+    assert [s["name"] for s in shards(fake, "S")] == ["S"]
+    assert fake.ids(fake.named("S")["id"]) == tids + [new]
+    mark = fake.mark()
+    sync(make_target(fake), "S", wanted)
+    assert fake.writes_since(mark, "playlist/updateTracksPosition") == []
+    assert fake.ids(fake.named("S")["id"]) == tids + [new]
+
+
 def test_a_track_already_in_another_shard_is_not_added_again(env):
     fake = FakeQobuz()
     tids = fake.add_tracks(6)

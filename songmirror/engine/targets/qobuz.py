@@ -1062,11 +1062,27 @@ class QobuzTarget(MirrorTarget):
         placed = {e["id"] for shard in lay["shards"] for e in shard["entries"]} & set(ids)
         queue = sorted(dict.fromkeys(t for t in ids if t not in placed),
                        key=lambda t: (t not in rank, rank.get(t, 0)))
+        single, moves = len(lay["shards"]) == 1, lay["stats"]["moves"]
         for left, tid in enumerate(queue):
             if self._place(lay, tid, rank, len(queue) - left):
                 placed.add(tid)
+        if single and len(lay["shards"]) == 1 and lay["stats"]["moves"] > moves:
+            self._restore_append_order(lay, [tid for tid in queue if tid in placed])
         self._refresh_markers(lay)
         return [tid for tid in ids if tid in placed]
+
+    def _restore_append_order(self, lay, tids):
+        """A write expected to create shard 2 stayed in one shard (Qobuz refused some tracks):
+        put this call's tracks back at the end in add order, as a plain append leaves them."""
+        shard = lay["shards"][0]
+        try:
+            self._resolve(lay, shard)
+            for tid in tids:
+                entry = next(e for e in reversed(shard["entries"]) if e["id"] == tid)
+                self._op_move(lay, shard, entry, len(shard["entries"]) + 1, note=False)
+        except Exception as exc:
+            log_warn(f'could not restore append order in "{shard["name"]}"; its new tracks stay '
+                     f"at their source positions ({exc})", tag=self.tag)
 
     def _add_plain(self, playlist, target_ids):
         """Add tracks one at a time and return the ids Qobuz accepted.
