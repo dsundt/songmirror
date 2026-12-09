@@ -1063,13 +1063,28 @@ class QobuzTarget(MirrorTarget):
         queue = sorted(dict.fromkeys(t for t in ids if t not in placed),
                        key=lambda t: (t not in rank, rank.get(t, 0)))
         single, moves = len(lay["shards"]) == 1, lay["stats"]["moves"]
+        lay.pop("presort", None)
         for left, tid in enumerate(queue):
             if self._place(lay, tid, rank, len(queue) - left):
                 placed.add(tid)
         if single and len(lay["shards"]) == 1 and lay["stats"]["moves"] > moves:
-            self._restore_append_order(lay, [tid for tid in queue if tid in placed])
+            accepted = [tid for tid in queue if tid in placed]
+            if accepted:
+                self._restore_append_order(lay, accepted)
+            else:
+                self._restore_order(lay, lay.get("presort"))
         self._refresh_markers(lay)
         return [tid for tid in ids if tid in placed]
+
+    def _restore_order(self, lay, original):
+        """The attempted split accepted nothing: put shard 1 back in the order it had before."""
+        shard = lay["shards"][0]
+        try:
+            for at, entry in enumerate(original or []):
+                if shard["entries"][at] is not entry:
+                    self._op_move(lay, shard, entry, at + 1, note=False)
+        except Exception as exc:
+            log_warn(f'could not restore the order of "{shard["name"]}" ({exc})', tag=self.tag)
 
     def _restore_append_order(self, lay, tids):
         """A write expected to create shard 2 stayed in one shard (Qobuz refused some tracks):
@@ -1293,6 +1308,7 @@ class QobuzTarget(MirrorTarget):
         shard = lay["shards"][0]
         if len(lay["shards"]) == 1 and len(shard["entries"]) >= self._limit(lay):
             self._resolve(lay, shard)
+            lay.setdefault("presort", list(shard["entries"]))
             wanted = sorted(shard["entries"], key=lambda e: (e["id"] not in rank, rank.get(e["id"], 0)))
             for at, entry in enumerate(wanted):
                 if shard["entries"][at] is not entry:

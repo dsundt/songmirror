@@ -1062,3 +1062,20 @@ def test_a_refused_add_does_not_leave_an_empty_new_shard(env):
     assert [p["name"] for p in fake.playlists.values()] == ["X"]
     assert fake.named("X")["description"] == "Just a mix"
     assert fake.ids(fake.named("X")["id"]) == tids
+
+
+def test_a_split_that_accepts_nothing_leaves_the_existing_order_alone(env):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(4)
+    sync(make_target(fake), "X", tids)
+    new = fake.add_track(200, "1950-01-01")  # sorts before everything
+    sync(make_target(fake), "X", [new] + tids)  # under the cap: appended at the end
+    before = fake.ids(fake.named("X")["id"])
+    assert before == tids + [new]
+    gone = fake.add_track(301, "2030-01-01")
+    fake.unavailable.add(gone)
+
+    sync(make_target(fake), "X", [new] + tids + [gone])  # shard 2 attempted, the add refused
+
+    assert [p["name"] for p in fake.playlists.values()] == ["X"]
+    assert fake.ids(fake.named("X")["id"]) == before
