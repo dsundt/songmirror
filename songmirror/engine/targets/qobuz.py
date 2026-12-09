@@ -316,8 +316,12 @@ def _collapse_shards(playlists):
             shards += [{**row, "_shard_n": n} for n, _id, row in sorted(rows, key=lambda r: r[:2])]
             counts = [shard.get("tracks_count") for shard in shards]
             own = _parse_marker(playlist.get("description"))
+            # Mixed visibility (a partly failed change) reads as unknown, so the editor
+            # offers both choices again instead of showing shard 1's value as settled.
+            mixed = len({shard.get("is_public") for shard in shards}) > 1
             out.append({**playlist, "_shards": shards, "_shard_cap": own[2] if own else None,
-                        "tracks_count": None if None in counts else sum(counts)})
+                        "tracks_count": None if None in counts else sum(counts),
+                        "is_public": None if mixed else playlist.get("is_public")})
         elif id(playlist) not in claimed:
             out.append(playlist)
     return out

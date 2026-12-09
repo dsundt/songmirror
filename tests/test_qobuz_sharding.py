@@ -914,3 +914,33 @@ def test_an_empty_source_holds_cross_shard_dedupe_deletes_too(pipeline):
     assert stats["removed"] == 0
     assert fake.writes_since(mark, "playlist/deleteTracks") == []
     assert fake.ids(two["id"]).count(tids[1]) == 1
+
+
+def test_a_partly_failed_privacy_change_reads_as_mixed_and_can_be_retried(filled, monkeypatch):
+    fake, _tids = filled
+    one, two, three = shards(fake, "X")
+    for shard in (one, two, three):
+        shard["is_public"] = True
+    real_update = FakeQobuz._playlist_update
+    failing = {three["id"]}
+
+    def update(self, args):
+        if int(args["playlist_id"]) in failing:
+            failing.clear()
+            raise Reject(400, "update refused")
+        return real_update(self, args)
+
+    monkeypatch.setattr(FakeQobuz, "_playlist_update", update)
+    with pytest.raises(RuntimeError, match="old visibility"):
+        make_target(fake).update_details(make_target(fake).list_playlists()["x"], {"public": False})
+    assert (one["is_public"], two["is_public"], three["is_public"]) == (False, False, True)
+
+    target = make_target(fake)  # the user reopens the playlist: a fresh listing
+    group = target.list_playlists()["x"]
+    assert target.playlist_public(group) is None  # not "Private": shard 3 is still public
+    mark = fake.mark()
+    target.update_details(group, {"public": False})
+
+    assert [s["is_public"] for s in shards(fake, "X")] == [False, False, False]
+    sent = [r[2]["is_public"] for r in fake.writes_since(mark, "playlist/update")]
+    assert sent and set(sent) == {"false"}  # shard 1 is never republished
