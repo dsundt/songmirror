@@ -1284,7 +1284,17 @@ class QobuzTarget(MirrorTarget):
             lay["stats"]["adds"] += 1
             if at < before:
                 lay["stats"]["moves"] += 1
-                self._op_move(lay, shard, entry, at + 1)
+                try:
+                    self._op_move(lay, shard, entry, at + 1)
+                except Exception:
+                    # Left at the tail, a later pass would find it present and never move it:
+                    # undo the append so that pass adds it again at its position.
+                    try:
+                        self._op_delete(lay, shard, entry)
+                    except Exception as undo:
+                        log_warn(f'could not undo the add of {tid} to "{shard["name"]}" after its move '
+                                 f"failed; it stays at the end of the shard ({undo})", tag=self.tag)
+                    raise
             return True
 
     def _cascade_out(self, lay, k):

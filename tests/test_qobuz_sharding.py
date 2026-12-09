@@ -869,3 +869,28 @@ def test_an_insert_that_creates_shard_two_lands_at_its_source_position(env, exec
     mark = fake.mark()
     assert sync(make_target(fake), "X", wanted)["added"] == 0
     assert fake.writes_since(mark) == []
+
+
+def test_a_retry_after_a_failed_move_places_the_track_at_its_source_position(filled, monkeypatch):
+    fake, tids = filled
+    new = fake.add_track(200, "1971-06-01")
+    wanted = by_date(fake, tids + [new])
+    real_move = FakeQobuz._playlist_updateTracksPosition
+
+    def move_fails_for_new(self, args):
+        by_entry = {str(e["playlist_track_id"]): str(e["id"]) for e in self._playlist(args)["tracks"]}
+        if by_entry.get(str(args["playlist_track_ids"])) == new:
+            raise Reject(503, "temporarily unavailable")
+        return real_move(self, args)
+
+    monkeypatch.setattr(FakeQobuz, "_playlist_updateTracksPosition", move_fails_for_new)
+    with pytest.raises(qobuz.TargetTransientError):
+        sync(make_target(fake), "X", wanted)  # the add of `new` lands, its move does not
+    monkeypatch.setattr(FakeQobuz, "_playlist_updateTracksPosition", real_move)
+
+    sync(make_target(fake), "X", wanted)
+
+    assert logical(fake, "X") == wanted
+    mark = fake.mark()
+    assert sync(make_target(fake), "X", wanted)["added"] == 0
+    assert fake.writes_since(mark) == []
