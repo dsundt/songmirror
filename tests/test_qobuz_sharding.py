@@ -797,3 +797,33 @@ def test_a_visibility_change_reports_a_shard_it_could_not_update(filled):
         target.update_details(group, {"public": False})
 
     assert (one["is_public"], two["is_public"]) == (False, False)
+
+
+def test_an_occurrence_removal_from_a_fresh_target_deletes_from_the_right_shard(filled):
+    fake, tids = filled
+    one, two, _three = shards(fake, "X")
+    entry = next(e for e in two["tracks"] if str(e["id"]) == tids[6])
+    target = make_target(fake)  # the playlist inspector's path: no tracks read first
+    group = target.find_playlist(str(one["id"]))
+    mark = fake.mark()
+
+    target.remove_occurrence(group, tids[6], str(entry["playlist_track_id"]))
+
+    deletes = fake.writes_since(mark, "playlist/deleteTracks")
+    assert [int(r[2]["playlist_id"]) for r in deletes] == [two["id"]]
+    assert logical(fake, "X") == [t for t in tids if t != tids[6]]
+
+
+def test_an_occurrence_removal_on_an_ordinary_playlist_stays_a_single_request(env):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(3)
+    pid = fake.seed_playlist("Plain", tids)
+    target = make_target(fake)
+    playlist = target.find_playlist(str(pid))
+    entry = fake.playlists[pid]["tracks"][1]
+    mark = fake.mark()
+
+    target.remove_occurrence(playlist, tids[1], str(entry["playlist_track_id"]))
+
+    assert [r[:2] for r in fake.requests[mark:]] == [("POST", "playlist/deleteTracks")]
+    assert fake.ids(pid) == [tids[0], tids[2]]

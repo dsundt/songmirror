@@ -1092,6 +1092,8 @@ class QobuzTarget(MirrorTarget):
         if entry_id is None:
             raise RuntimeError(f"Qobuz did not return the playlist_track_id for track {track.get('id')}")
         lay = self._layout_map().get(str(playlist["id"]))
+        if lay is None and playlist.get("_shards") and not track.get("_shard_id"):
+            lay = self._layout(playlist)  # an occurrence id alone does not say which shard holds it
         shard = self._shard_of(lay, track) if lay else None
         if shard is not None and shard["id"] != str(playlist["id"]):
             shard_id = shard["id"]
@@ -1106,7 +1108,7 @@ class QobuzTarget(MirrorTarget):
         )
         polite_sleep(0.3)
         if shard is not None:
-            shard["entries"][:] = [e for e in shard["entries"] if e["relationship_id"] != entry_id]
+            shard["entries"][:] = [e for e in shard["entries"] if str(e["relationship_id"]) != str(entry_id)]
             if len(lay["shards"]) >= 2:
                 self._sync_marker(lay, shard)
 
@@ -1116,7 +1118,8 @@ class QobuzTarget(MirrorTarget):
         tagged = track.get("_shard_id")
         return next((s for s in lay["shards"]
                      if (s["id"] == str(tagged) if tagged is not None
-                         else any(e["relationship_id"] == track.get("relationship_id") for e in s["entries"]))), None)
+                         else any(str(e["relationship_id"]) == str(track.get("relationship_id"))
+                                  for e in s["entries"]))), None)
 
     # --- sharding engine -------------------------------------------------
 
