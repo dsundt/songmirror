@@ -1284,7 +1284,8 @@ class QobuzTarget(MirrorTarget):
         with it (the position is chosen again under the lower limit), and persist it in
         shard 1's marker only if the retry succeeds."""
         try:
-            return self._place_at(lay, tid, self._index(lay, tid, rank, incoming))
+            return self._place_at(lay, tid, self._index(lay, tid, rank, incoming),
+                                  lambda: self._insert_index(lay, tid, rank, self._ranked(lay, incoming)))
         except QobuzRequestRejected as exc:
             size = getattr(exc, "shard_size", None)
             if exc.status != 400 or size is None or not max(1, self._cap // 4) <= size < self._effective_cap(lay):
@@ -1294,7 +1295,8 @@ class QobuzTarget(MirrorTarget):
                      tag=self.tag)
             lay["cap"] = size
             try:
-                placed = self._place_at(lay, tid, self._index(lay, tid, rank, incoming))
+                placed = self._place_at(lay, tid, self._index(lay, tid, rank, incoming),
+                                        lambda: self._insert_index(lay, tid, rank, self._ranked(lay, incoming)))
             except Exception:
                 lay["cap"] = previous
                 raise
@@ -1316,7 +1318,9 @@ class QobuzTarget(MirrorTarget):
                     self._op_move(lay, shard, entry, at + 1)
         return self._insert_index(lay, tid, rank, self._ranked(lay, incoming))
 
-    def _place_at(self, lay, tid, index):
+    def _place_at(self, lay, tid, index, reindex=None):
+        """Add `tid` at logical `index`. `reindex` recomputes it after a cascade: parking a removed
+        track shifts positions, so the index chosen earlier would be stale."""
         start = list(lay["shards"])
         while True:
             k, at = self._locate(lay, index)
@@ -1324,6 +1328,8 @@ class QobuzTarget(MirrorTarget):
             before = len(shard["entries"])
             if before >= self._limit(lay):
                 self._cascade_out(lay, k)
+                if reindex:
+                    index = reindex()
                 continue
             if lay["dry"]:
                 log_note(f'would add {tid} to "{shard["name"]}" at {at + 1}', tag=self.tag)
@@ -1354,7 +1360,7 @@ class QobuzTarget(MirrorTarget):
                     raise
             return True
 
-    def _cascade_out(self, lay, k, _parked=0):
+    def _cascade_out(self, lay, k):
         """Move shard k's last track to the front of the next shard (add there first, then delete here).
 
         A track Qobuz has since removed from its catalogue still sits in the playlist but cannot be
@@ -1362,11 +1368,16 @@ class QobuzTarget(MirrorTarget):
         anyway) and the next-to-last track cascades instead."""
         shard = lay["shards"][k]
         self._resolve(lay, shard)
-        last = shard["entries"][-1]
         t = self._spill(lay, k)
         target = lay["shards"][t]
         if len(target["entries"]) >= self._limit(lay):
             self._cascade_out(lay, t)
+        parked = 0
+        while not self._cascade_last(lay, shard, target, shard["entries"][-1], parked):
+            parked += 1
+
+    def _cascade_last(self, lay, shard, target, last, parked):
+        """Cascade `last` into `target`; False if it was parked instead and the next one should go."""
         lay["stats"]["cascades"] += 1
         if lay["dry"]:
             log_note(f'would cascade {last["id"]} from "{shard["name"]}" to the front of "{target["name"]}"',
@@ -1377,19 +1388,20 @@ class QobuzTarget(MirrorTarget):
             try:
                 entry = self._op_append(lay, target, last["id"])
             except QobuzRequestRejected as exc:
-                if (exc.status != 400 or lay["dry"] or _parked >= len(shard["entries"]) - 1
+                if (exc.status != 400 or lay["dry"] or parked >= len(shard["entries"]) - 1
                         or not self._track_unavailable(last["id"])):
                     raise
                 log_warn(f'track {last["id"]} is gone from the Qobuz catalogue; parking it at the front of '
                          f'"{shard["name"]}" instead of moving it to the next playlist', tag=self.tag)
                 lay["stats"]["cascades"] -= 1
                 self._op_move(lay, shard, last, 1, note=False)
-                return self._cascade_out(lay, k, _parked + 1)
+                return False
             if before:
                 self._op_move(lay, target, entry, 1, note=False)
             if not lay["dry"]:  # a removal planned from the pre-pass read must follow the track
                 lay.setdefault("moved", {})[str(last["relationship_id"])] = entry["relationship_id"]
         self._op_delete(lay, shard, last)
+        return True
 
     def _op_create_shard(self, lay, after_index, n):
         shards = lay["shards"]

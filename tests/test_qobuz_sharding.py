@@ -376,6 +376,7 @@ def test_a_track_gone_from_the_catalogue_is_parked_not_cascaded(filled):
     first = fake.ids(shards(fake, "X")[0]["id"])
     assert first[0] == ghost                      # parked at the front of its own shard
     assert new in logical(fake, "X")
+    assert [t for t in logical(fake, "X") if t != ghost] == wanted  # new track after 102, not before it
     assert sorted(logical(fake, "X")) == sorted(tids + [new])  # nothing lost, nothing duplicated
     assert all(len(fake.ids(s["id"])) <= 5 for s in shards(fake, "X"))
 
