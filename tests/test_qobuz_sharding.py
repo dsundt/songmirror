@@ -720,3 +720,49 @@ def test_mirror_pair_inserts_a_mid_list_track_at_its_source_position(pipeline):
     assert stats["added"] == 1 and stats["removed"] == 0
     assert sizes(fake, "X") == [5, 5, 3]
     assert logical(fake, "X") == wanted
+
+
+# --------------------------------------------------------------------------- #
+# Review follow-ups (PR #1)
+# --------------------------------------------------------------------------- #
+
+def _cache_ledger(songs, playlist_id):
+    archive.set_playlist_detail_cache(songs, {"provider": "qobuz", "id": str(playlist_id),
+                                              "name": "X", "tracks": []})
+    assert archive.get_playlist_detail_cache(songs, "qobuz", str(playlist_id)) is not None
+
+
+def test_a_dedupe_only_pass_drops_the_cached_playlist_ledger(pipeline):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(12)
+    added = {tid: "2024-01-01" for tid in tids}
+    _mirror(fake, pipeline, _source(fake, tids, added))
+    one, two, _three = shards(fake, "X")
+    fake.inject(two["id"], tids[1])
+    _cache_ledger(pipeline, one["id"])
+
+    stats = _mirror(fake, pipeline, _source(fake, tids, added))
+
+    assert (stats["added"], stats["removed"]) == (0, 0)  # only the hook wrote
+    assert fake.ids(two["id"]).count(tids[1]) == 0
+    assert archive.get_playlist_detail_cache(pipeline, "qobuz", str(one["id"])) is None
+
+
+def test_a_hook_failure_after_a_delete_drops_the_cached_playlist_ledger(pipeline, monkeypatch):
+    fake = FakeQobuz()
+    tids = fake.add_tracks(12)
+    added = {tid: "2024-01-01" for tid in tids}
+    _mirror(fake, pipeline, _source(fake, tids, added))
+    one, two, _three = shards(fake, "X")
+    fake.inject(two["id"], tids[1])
+    # an outdated marker makes the hook rewrite it after the dedupe delete; that write fails
+    fake.playlists[two["id"]]["description"] = marker_line(two).replace(" n=2", " n=2 cap=9")
+    _cache_ledger(pipeline, one["id"])
+    monkeypatch.setattr(FakeQobuz, "_playlist_update",
+                        lambda self, args: (_ for _ in ()).throw(Reject(400, "update refused")))
+
+    with pytest.raises(qobuz.QobuzRequestRejected):
+        _mirror(fake, pipeline, _source(fake, tids, added))
+
+    assert fake.ids(two["id"]).count(tids[1]) == 0  # the delete landed before the failure
+    assert archive.get_playlist_detail_cache(pipeline, "qobuz", str(one["id"])) is None

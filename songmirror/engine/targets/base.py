@@ -1360,7 +1360,18 @@ def mirror_pair(target, sp_tracks, sp_playlist, tgt_playlist, cache, songs, *, e
             removals_skipped, removals, guard = len(removals), [], True
 
     arrange = getattr(target, "arrange_source_order", None)
-    if callable(arrange) and not is_favorite_resource:
+    arranging = callable(arrange) and not is_favorite_resource
+    if execute and (additions or removals or arranging):
+        # Invalidate before the first provider write: a batched/ordered add, or
+        # the hook's own deletes, can partially land before a transient
+        # exception. A cached ledger must never survive with the pre-write
+        # contents in that case.
+        playlist_id = _resource_id(target, tgt_playlist)
+        if playlist_id is not None:
+            archive.invalidate_playlist_detail_cache(
+                songs, target.source, playlist_id
+            )
+    if arranging:
         queued = {id(item[3]): item[0] for item in additions}
         ordered_ids = []
         for track in sp_tracks:
@@ -1372,15 +1383,6 @@ def mirror_pair(target, sp_tracks, sp_playlist, tgt_playlist, cache, songs, *, e
                 execute=execute, removal_budget=max(0, max_removals - len(removals)))
 
     if execute:
-        if additions or removals:
-            # Invalidate before the first provider write: a batched/ordered add
-            # can partially land before a transient exception. A cached ledger
-            # must never survive with the pre-write contents in that case.
-            playlist_id = _resource_id(target, tgt_playlist)
-            if playlist_id is not None:
-                archive.invalidate_playlist_detail_cache(
-                    songs, target.source, playlist_id
-                )
         if additions:
             if chronology_replay:
                 result = target.replay_chronology(tgt_playlist, chronology_replay)
