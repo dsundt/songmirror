@@ -1359,16 +1359,32 @@ def mirror_pair(target, sp_tracks, sp_playlist, tgt_playlist, cache, songs, *, e
             held_back = held_removals(target.name, name, removals, max_removals)
             removals_skipped, removals, guard = len(removals), [], True
 
+    arrange = getattr(target, "arrange_source_order", None)
+    arranging = callable(arrange) and not is_favorite_resource
+    if execute and (additions or removals or arranging):
+        # Invalidate before the first provider write: a batched/ordered add, or
+        # the hook's own deletes, can partially land before a transient
+        # exception. A cached ledger must never survive with the pre-write
+        # contents in that case.
+        playlist_id = _resource_id(target, tgt_playlist)
+        if playlist_id is not None:
+            archive.invalidate_playlist_detail_cache(
+                songs, target.source, playlist_id
+            )
+    if arranging:
+        queued = {id(item[3]): item[0] for item in additions}
+        ordered_ids = []
+        for track in sp_tracks:
+            if id(track) in queued:
+                ordered_ids.append(queued[id(track)])
+            elif (match := current_by_source.get(id(track))) is not None and match[0] is not None:
+                ordered_ids.append(match[0])
+        # A guard that holds every removal this pass holds the hook's dedupe deletes too.
+        held_all = empty_source or incomplete_metadata or (removals_skipped and not removals)
+        arrange(tgt_playlist, ordered_ids, [item[0] for item in additions], execute=execute,
+                removal_budget=0 if held_all else max(0, max_removals - len(removals)))
+
     if execute:
-        if additions or removals:
-            # Invalidate before the first provider write: a batched/ordered add
-            # can partially land before a transient exception. A cached ledger
-            # must never survive with the pre-write contents in that case.
-            playlist_id = _resource_id(target, tgt_playlist)
-            if playlist_id is not None:
-                archive.invalidate_playlist_detail_cache(
-                    songs, target.source, playlist_id
-                )
         if additions:
             if chronology_replay:
                 result = target.replay_chronology(tgt_playlist, chronology_replay)
