@@ -452,16 +452,24 @@ def library_directory() -> LibraryDirectory:
                 partial = True
                 continue
             name = data.get("name") or ""
+            owner = (data.get("ownerV2") or {}).get("data") or {}
+            editable = bool((data.get("currentUserCapabilities") or {}).get("canEditItems"))
             if not str(name).strip():
                 name = _hydrate_playlist_name(uri) or ""
                 if not name:
                     name = f"Untitled playlist ({pid})"
-                    partial = True
-                    log_warn(
-                        f"playlist {pid} has no name even after a direct lookup - "
-                        f"using a fallback label", tag="spotify")
-            owner = (data.get("ownerV2") or {}).get("data") or {}
-            editable = bool((data.get("currentUserCapabilities") or {}).get("canEditItems"))
+                    if editable:
+                        partial = True
+                        log_warn(
+                            f"playlist {pid} has no name even after a direct lookup - "
+                            f"using a fallback label", tag="spotify")
+                    else:
+                        # A followed playlist the user cannot edit is never one we write to
+                        # or would duplicate, and it cannot match a name we are looking for,
+                        # so it does not make the directory unreliable.
+                        log_warn(
+                            f"followed playlist {pid} has no name - listed with a fallback "
+                            f"label; it does not block syncs", tag="spotify")
             out.append({
                 "id": pid,
                 "uri": uri,

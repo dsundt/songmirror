@@ -617,6 +617,31 @@ def test_library_directory_falls_back_to_a_placeholder_when_hydration_also_comes
     assert partial is True  # a guessed label must not look like an authoritative name
 
 
+def test_a_nameless_followed_playlist_does_not_make_the_directory_partial(monkeypatch):
+    """A read-only followed playlist with no name cannot be duplicated or targeted; an owned one still blocks."""
+    from songmirror.engine import spotify_cookie as sc
+
+    followed = _row("spotify:playlist:followed")
+    followed["item"]["data"]["currentUserCapabilities"] = {"canEditItems": False}
+    owned = _row("spotify:playlist:owned")
+    owned["item"]["data"]["currentUserCapabilities"] = {"canEditItems": True}
+
+    def run(rows):
+        def fake_pf(op, variables):
+            if op == "libraryV3":
+                return _library_page(rows, len(rows))
+            return {"playlistV2": {"name": ""}}
+        monkeypatch.setattr(sc, "_pf", fake_pf)
+        return sc.library_directory()
+
+    playlists, partial = run([followed, _row("spotify:playlist:ok", name="Good")])
+    assert partial is False
+    assert {p["id"] for p in playlists} == {"followed", "ok"}
+
+    _, partial = run([owned])
+    assert partial is True  # an owned nameless playlist could hide an existing one
+
+
 def test_library_directory_advances_pagination_by_raw_rows_not_accepted_rows(monkeypatch):
     from songmirror.engine import spotify_cookie as sc
 
